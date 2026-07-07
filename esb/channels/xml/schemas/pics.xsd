@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+    <xs:element name="Disbursement">
+        <xs:complexType>
+            <xs:sequence>
+                <xs:element name="txn_id" type="xs:string"/>
+                <xs:element name="sender" type="xs:string"/>
+                <xs:element name="receiver" type="xs:string"/>
+                <xs:element name="sum" type="xs:decimal"/>
+            </xs:sequence>
+        </xs:complexType>
+    </xs:element>
+</xs:schema>
