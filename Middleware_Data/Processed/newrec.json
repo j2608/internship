@@ -1,0 +1,15 @@
+{
+
+  "request_id": "REQ2001",
+
+  "routing_key": "PAYMENT",
+
+  "from_account": "ACC789",
+
+  "to_account": "ACC999",
+
+  "amount": 2500.00,
+
+  "currency": "INR"
+
+}

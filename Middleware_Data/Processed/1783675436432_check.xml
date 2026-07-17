@@ -1,0 +1,9 @@
+<payment>
+    <requestId>CURL-XML-001</requestId>
+    <from>PFMS_GOV_ACCOUNT</from>
+    <to>ACC-999</to>
+    <amount>2500.00</amount>
+    <transactionType>NEFT</transactionType>
+    <currency>INR</currency>
+    <remarks>Testing XML Channel</remarks>
+</payment>

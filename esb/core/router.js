@@ -5,8 +5,7 @@ const { CanonicalResponse } = require('./canonicalModel');
 const CBS_BASE_URL = 'http://localhost:4000';
 
 async function routeAndRespond(canonicalReq, targetPayload) {
-    // 🚦 OVERRIDE: Force ALL traffic to the CBS transfer endpoint
-    const targetUrl = `${CBS_BASE_URL}/transfer`;
+    const targetUrl = `${CBS_BASE_URL}/process`;
 
     const headers = { 'X-Request-ID': canonicalReq.requestId };
     if (typeof targetPayload === 'string') {
@@ -16,7 +15,7 @@ async function routeAndRespond(canonicalReq, targetPayload) {
     }
 
     try {
-        console.log(`[ESB Router] OVERRIDE ACTIVE: Forcing dispatch to ${targetUrl}`);
+        console.log(`[ESB Router] Dispatching to ${targetUrl}`);
         const response = await axios.post(targetUrl, targetPayload, { headers, timeout: 5000 });
         
         return new CanonicalResponse(

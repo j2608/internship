@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<PaymentRequest>
+    <MsgId>TXN2001</MsgId>
+    <SourceAccount>ACC789</SourceAccount>
+    <TargetAccount>ACC123</TargetAccount>
+    <TotalAmount>10000</TotalAmount>
+</PaymentRequest>

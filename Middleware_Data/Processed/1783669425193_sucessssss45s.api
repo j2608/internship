@@ -1,0 +1,8 @@
+{
+    "payload": {
+        "request_id": "SUCCESS-TEST-999",
+        "senderAccount": "PFMS_GOV_ACCOUNT",
+        "targetAccount": "ACC-999",
+        "amount": 2500.00
+    }
+}

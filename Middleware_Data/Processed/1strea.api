@@ -1,0 +1,21 @@
+{
+
+    "requestId": "API-100001",
+
+    "from": "PFMS_GOV_ACCOUNT",
+
+    "to": "ACC-999", 
+
+    "amount": 5, 
+
+    "transactionType": "NEFT",
+
+    "destinationSystem": "pfms-pao",
+
+    "currency": "INR",
+
+    "priority": "HIGH",
+
+    "remarks": "Salary Payment"
+
+}

@@ -5,9 +5,11 @@ function generateDestinationPayload(canonicalReq) {
     // For now, we adapt to what the existing mock-cbs.js expects (JSON)
     if (canonicalReq.destinationSystem === 'cbs') {
         return {
-            from: canonicalReq.fromAccount,
-            to: canonicalReq.toAccount,
-            amount: canonicalReq.amount
+            body: {
+                fromAccount: canonicalReq.fromAccount,
+                toAccount: canonicalReq.toAccount,
+                amount: canonicalReq.amount
+            }
         };
     }
     
@@ -20,5 +22,4 @@ function generateDestinationPayload(canonicalReq) {
         transaction_type: canonicalReq.transactionType
     };
 }
-
 module.exports = { generateDestinationPayload };

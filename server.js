@@ -4,9 +4,42 @@ const axios = require("axios");
 const CircuitBreaker = require("opossum");
 const Bottleneck = require("bottleneck");
 const crypto = require("crypto");
-const { XMLParser } = require("fast-xml-parser");
-const { create } = require("xmlbuilder2");
+const fs = require("fs");
+const path = require("path");
 const app = express();
+const startFolderWatcher = require("./watcher/folderWatcher");
+
+// ==========================================================================
+// 🏛️ EXTERNAL ESB INTEGRATION — SINGLE GATEWAY
+// ==========================================================================
+const ESB_BASE_URL = process.env.ESB_BASE_URL || "http://localhost:4200";
+
+const ESB_CHANNELS = {
+    json: `${ESB_BASE_URL}/channel/json`,
+    xml: `${ESB_BASE_URL}/channel/xml`,
+    csv: `${ESB_BASE_URL}/channel/csv`,
+    api: `${ESB_BASE_URL}/channel/api`
+};
+
+function resolveEsbChannel(contentType) {
+    const ct = (contentType || "").toLowerCase();
+    if (ct.includes("api")) return "api";
+    if (ct.includes("xml")) return "xml";
+    if (ct.includes("csv")) return "csv";
+    if (ct.includes("iso8583") || ct.includes("x-www-form-urlencoded") || ct.includes("text/plain")) return "api";
+    return "json";
+}
+
+function extensionForContentType(contentType) {
+    const ct = (contentType || "").toLowerCase();
+    if (ct.includes("api")) return "api";
+    if (ct.includes("xml")) return "xml";
+    if (ct.includes("csv")) return "csv";
+    if (ct.includes("iso8583")) return "iso";
+    if (ct.includes("x-www-form-urlencoded")) return "txt";
+    if (ct.includes("text/plain")) return "txt";
+    return "json";
+}
 
 // ==========================================
 // 🛠️ CORS & PARSER CONFIGURATION MATRIX
@@ -15,19 +48,13 @@ app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "http://localhost:3000");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, X-Target-System, X-Routing-Key");
+    res.setHeader("Access-Control-Expose-Headers", "X-Transaction-ID, X-Status, X-ACK-Timestamp, X-Processing-Complete");
     if (req.method === "OPTIONS") return res.sendStatus(200);
     next();
 });
 
 app.use(express.json());
 
-// 🌐 Universal Parser: Accept multiple non-JSON formats as raw text
-// NOTE: this list previously omitted "text/plain" and
-// "application/x-www-form-urlencoded" — exactly the two Content-Types the
-// dashboard's "Plain Text" and "Form URL-Encoded" raw-sender presets emit.
-// Without a matching parser, req.body was left completely undefined for
-// those two formats, and reading req.body.request_id below crashed the
-// process. Both are now included explicitly.
 app.use(express.text({
     type: [
         "application/xml",
@@ -35,22 +62,50 @@ app.use(express.text({
         "text/csv",
         "application/iso8583",
         "text/plain",
-        "application/x-www-form-urlencoded"
+        "application/x-www-form-urlencoded",
+        "application/api"
     ]
 }));
 
-// 🛟 SAFETY NET: the "Any-Format Raw Message Sender" panel lets a user type
-// literally any Content-Type header. No fixed list above can anticipate
-// every one of them. This catch-all runs last and only fires if nothing
-// else has already consumed the body (body-parser internally skips parsers
-// once req._body has been set), guaranteeing req.body is never undefined —
-// worst case it's an empty string / raw text — no matter what Content-Type
-// arrives.
 app.use(express.text({ type: () => true }));
 
-const xmlParser = new XMLParser({
-    ignoreAttributes: false
-});
+// ==========================================
+// 📤 RESPONSE-TO-FILE PERSISTENCE
+// ==========================================
+const RESPONSE_OUTPUT_DIR = path.join(__dirname, "watcher", "responses");
+const RESPONSE_OUTPUT_SUCCESS_DIR = path.join(RESPONSE_OUTPUT_DIR, "processed");
+const RESPONSE_OUTPUT_FAILED_DIR = path.join(RESPONSE_OUTPUT_DIR, "failed");
+const MIDDLEWARE_API_RESPONSE_DIR = path.join(__dirname, "Middleware_Data", "Response");
+
+try {
+    fs.mkdirSync(RESPONSE_OUTPUT_SUCCESS_DIR, { recursive: true });
+    fs.mkdirSync(RESPONSE_OUTPUT_FAILED_DIR, { recursive: true });
+    fs.mkdirSync(MIDDLEWARE_API_RESPONSE_DIR, { recursive: true });
+    console.log(`📤 [Response Writer] Output folders ready:\n    - ${RESPONSE_OUTPUT_SUCCESS_DIR}\n    - ${RESPONSE_OUTPUT_FAILED_DIR}\n    - ${MIDDLEWARE_API_RESPONSE_DIR}`);
+} catch (e) {
+    console.error("❌ [Response Writer] Could not create output folders:", e.message);
+}
+
+function writeResponseToOutputFolder(requestId, originalFileName, contentType, formattedBody, success) {
+    try {
+        const ct = (contentType || "").toLowerCase();
+        const isApiFormat = ct.includes("api");
+        const dir = isApiFormat
+            ? MIDDLEWARE_API_RESPONSE_DIR
+            : (success ? RESPONSE_OUTPUT_SUCCESS_DIR : RESPONSE_OUTPUT_FAILED_DIR);
+        const ext = extensionForContentType(contentType);
+        const baseName = originalFileName
+            ? path.basename(originalFileName, path.extname(originalFileName))
+            : requestId;
+        const safeBaseName = String(baseName).replace(/[^a-zA-Z0-9_\-.]/g, "_");
+        const outPath = path.join(dir, `${safeBaseName}__${requestId}.${ext}`);
+        const body = typeof formattedBody === "string" ? formattedBody : JSON.stringify(formattedBody, null, 2);
+        fs.writeFileSync(outPath, body, "utf8");
+        console.log(`📤 [Response Writer] ${success ? "SUCCESS" : "FAILURE"} response for ${requestId} -> ${outPath}`);
+    } catch (e) {
+        console.error(`❌ [Response Writer] Failed to write response file for ${requestId}:`, e.message);
+    }
+}
 
 // ==========================================
 // 🗄️ DATABASE CONNECTION POOL
@@ -69,11 +124,6 @@ let isManualProcessing = false;
 // ==========================================
 // 🕹️ WORKFLOW ORCHESTRATION ENGINE STATE
 // ==========================================
-// Global pipeline control (Start/Stop). When PAUSED, workers stop claiming new
-// messages and any message that is about to enter the Circuit Breaker / ISO /
-// CBS leg of the pipeline is checkpointed and handed back to the queue instead
-// of being executed. On RESUME, processing continues from the checkpointed
-// workflow_stage rather than restarting the transaction from scratch.
 let engineState = "RUNNING"; // RUNNING | PAUSED
 
 async function loadEngineState() {
@@ -104,12 +154,50 @@ async function connectDB() {
         console.log("✅ Connected to SQL Server Production Pool");
         await ensureSchemaLedger();
         await loadEngineState();
+        await recoverInFlightMessagesOnBoot();
     } catch (err) {
         console.error("❌ Database Initialization Error:", err.message);
         process.exit(1);
     }
 }
 
+// ==========================================
+// 🩹 CRASH RECOVERY
+// ==========================================
+async function recoverInFlightMessagesOnBoot() {
+    if (!pool) return;
+    try {
+        const result = await pool.request().query(`
+            UPDATE messages SET status = 'RETRYING', locked_by = NULL, updated_at = GETDATE()
+            OUTPUT inserted.id, inserted.request_id, deleted.workflow_stage AS previous_stage, deleted.locked_by AS previous_worker
+            WHERE status = 'PROCESSING';
+        `);
+
+        if (result.recordset.length === 0) {
+            console.log("🩹 [Boot Recovery] No orphaned in-flight messages found — clean start.");
+        } else {
+            console.log(`🩹 [Boot Recovery] Found ${result.recordset.length} message(s) still marked PROCESSING from before this restart.`);
+        }
+
+        for (const row of result.recordset) {
+            const stoppedAt = row.previous_stage || "UNKNOWN";
+            console.log(`🩹 [Boot Recovery] Request ${row.request_id} was stopped at stage '${stoppedAt}' (worker '${row.previous_worker}' never came back). Recording and requeuing as RETRYING.`);
+            await recoverWorkflowExecution(row.request_id, stoppedAt);
+        }
+
+        const staleLedger = await pool.request().query(`
+            SELECT request_id, current_stage, status FROM workflow_execution WHERE status IN ('RUNNING', 'PAUSED')
+        `);
+        if (staleLedger.recordset.length > 0) {
+            console.log(`🩹 [Boot Recovery] ${staleLedger.recordset.length} workflow_execution row(s) were still RUNNING/PAUSED at last shutdown:`);
+            staleLedger.recordset.forEach(r => console.log(`    - ${r.request_id}: stage='${r.current_stage}' status='${r.status}'`));
+        }
+    } catch (e) { console.error("❌ [Boot Recovery] failed:", e.message); }
+}
+
+// ==========================================
+// 🧱 SCHEMA LEDGER
+// ==========================================
 async function ensureSchemaLedger() {
     try {
         await pool.request().query(`
@@ -127,6 +215,14 @@ async function ensureSchemaLedger() {
                 ALTER TABLE messages ADD target_system VARCHAR(50) NOT NULL CONSTRAINT DF_messages_target_system DEFAULT 'cbs';
             IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('messages') AND name = 'workflow_stage')
                 ALTER TABLE messages ADD workflow_stage VARCHAR(50) NULL;
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('messages') AND name = 'paused_at_stage')
+                ALTER TABLE messages ADD paused_at_stage VARCHAR(50) NULL;
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('messages') AND name = 'raw_payload')
+                ALTER TABLE messages ADD raw_payload NVARCHAR(MAX) NULL;
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('messages') AND name = 'content_type')
+                ALTER TABLE messages ADD content_type VARCHAR(100) NULL;
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('messages') AND name = 'esb_channel')
+                ALTER TABLE messages ADD esb_channel VARCHAR(20) NULL;
 
             IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID('dead_letter_messages') AND type = 'U')
             BEGIN
@@ -162,6 +258,8 @@ async function ensureSchemaLedger() {
                 ALTER TABLE processed_messages ADD reconciled_at DATETIME NULL;
             IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('processed_messages') AND name = 'target_system')
                 ALTER TABLE processed_messages ADD target_system VARCHAR(50) NULL;
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('processed_messages') AND name = 'esb_channel')
+                ALTER TABLE processed_messages ADD esb_channel VARCHAR(20) NULL;
 
             IF NOT EXISTS (SELECT * FROM sys.objects WHERE object_id = OBJECT_ID('reconciliation_mismatches') AND type = 'U')
             BEGIN
@@ -203,6 +301,10 @@ async function ensureSchemaLedger() {
                 );
                 CREATE INDEX IX_workflow_execution_request_id ON workflow_execution(request_id);
             END
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('workflow_execution') AND name = 'payload_data')
+                ALTER TABLE workflow_execution ADD payload_data NVARCHAR(MAX) NULL;
+            IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('workflow_execution') AND name = 'paused_at_stage')
+                ALTER TABLE workflow_execution ADD paused_at_stage VARCHAR(50) NULL;
         `);
     } catch (err) { console.error("❌ Schema Compilation Exception:", err.message); }
 }
@@ -212,59 +314,95 @@ function safeParse(data) {
 }
 
 // ==========================================
-// 🧾 WORKFLOW EXECUTION LEDGER (workflow_execution table)
+// 🧾 WORKFLOW EXECUTION LEDGER
 // ==========================================
-// Purely additive tracking layer — records the lifecycle of every request_id
-// (started / stage changes / paused / resumed / completed / failed) into the
-// workflow_execution table. Never throws into the caller; logs and swallows.
-
-async function startWorkflowExecution(requestId, stage) {
+async function startWorkflowExecution(requestId, stage, payload) {
     if (!pool) return;
     try {
         await pool.request()
             .input("request_id", sql.VarChar, requestId)
             .input("stage", sql.VarChar, stage || "RECEIVED")
-            .query(`INSERT INTO workflow_execution (request_id, current_stage, status, started_at) VALUES (@request_id, @stage, 'RUNNING', GETDATE());`);
+            .input("payload_data", sql.NVarChar, payload !== undefined ? JSON.stringify(payload) : null)
+            .query(`INSERT INTO workflow_execution (request_id, current_stage, status, started_at, payload_data) VALUES (@request_id, @stage, 'RUNNING', GETDATE(), @payload_data);`);
     } catch (e) { console.error("❌ [WorkflowExecution] start failed:", e.message); }
 }
 
-async function updateWorkflowStage(requestId, stage) {
+async function updateWorkflowStage(requestId, stage, payload) {
     if (!pool) return;
     try {
-        await pool.request()
+        const request = pool.request()
             .input("request_id", sql.VarChar, requestId)
-            .input("stage", sql.VarChar, stage)
-            .query(`
+            .input("stage", sql.VarChar, stage);
+        if (payload !== undefined) {
+            request.input("payload_data", sql.NVarChar, JSON.stringify(payload));
+            await request.query(`
+                UPDATE workflow_execution SET current_stage = @stage, payload_data = @payload_data
+                WHERE id = (SELECT TOP (1) id FROM workflow_execution WHERE request_id = @request_id AND status IN ('RUNNING','PAUSED') ORDER BY id DESC);
+            `);
+        } else {
+            await request.query(`
                 UPDATE workflow_execution SET current_stage = @stage
                 WHERE id = (SELECT TOP (1) id FROM workflow_execution WHERE request_id = @request_id AND status IN ('RUNNING','PAUSED') ORDER BY id DESC);
             `);
+        }
     } catch (e) { console.error("❌ [WorkflowExecution] stage update failed:", e.message); }
 }
 
 async function pauseWorkflowExecution(requestId) {
     if (!pool) return;
     try {
-        await pool.request()
+        const result = await pool.request()
             .input("request_id", sql.VarChar, requestId)
             .query(`
-                UPDATE workflow_execution SET status = 'PAUSED', paused_at = GETDATE()
+                UPDATE workflow_execution SET status = 'PAUSED', paused_at = GETDATE(), paused_at_stage = current_stage
                 WHERE id = (SELECT TOP (1) id FROM workflow_execution WHERE request_id = @request_id AND status = 'RUNNING' ORDER BY id DESC);
             `);
+        const affected = result.rowsAffected?.[0] ?? 0;
+        if (affected === 0) {
+            console.log(`⚠️ [WorkflowExecution] pause (single) matched 0 rows for request_id=${requestId}.`);
+        } else {
+            console.log(`⏸️ [WorkflowExecution] paused_at stamped for request_id=${requestId} (${affected} row).`);
+        }
     } catch (e) { console.error("❌ [WorkflowExecution] pause (single) failed:", e.message); }
 }
 
 async function pauseAllRunningWorkflowExecutions() {
-    if (!pool) return;
+    if (!pool) return 0;
     try {
-        await pool.request().query(`UPDATE workflow_execution SET status = 'PAUSED', paused_at = GETDATE() WHERE status = 'RUNNING';`);
-    } catch (e) { console.error("❌ [WorkflowExecution] bulk pause failed:", e.message); }
+        const result = await pool.request().query(`
+            UPDATE workflow_execution
+            SET status = 'PAUSED', paused_at = GETDATE(), paused_at_stage = current_stage
+            OUTPUT inserted.request_id, inserted.paused_at_stage
+            WHERE status = 'RUNNING';
+        `);
+        const affected = result.recordset.length;
+        if (affected > 0) {
+            console.log(`⏸️ [WorkflowExecution] bulk pause matched ${affected} RUNNING row(s): ${result.recordset.map(r => `${r.request_id}@${r.paused_at_stage}`).join(", ")}`);
+        } else {
+            console.log("⏸️ [WorkflowExecution] bulk pause matched 0 rows.");
+        }
+        return affected;
+    } catch (e) { console.error("❌ [WorkflowExecution] bulk pause failed:", e.message); return 0; }
 }
 
 async function resumeAllPausedWorkflowExecutions() {
-    if (!pool) return;
+    if (!pool) return 0;
     try {
-        await pool.request().query(`UPDATE workflow_execution SET status = 'RUNNING', resumed_at = GETDATE() WHERE status = 'PAUSED';`);
-    } catch (e) { console.error("❌ [WorkflowExecution] bulk resume failed:", e.message); }
+        const result = await pool.request().query(`
+            UPDATE we
+            SET we.status = 'RUNNING', we.resumed_at = GETDATE()
+            OUTPUT inserted.request_id
+            FROM workflow_execution we
+            WHERE we.status = 'PAUSED';
+        `);
+        const affected = result.recordset.length;
+        if (affected > 0) {
+            console.log(`▶️ [WorkflowExecution] bulk resume matched ${affected} PAUSED row(s): ${result.recordset.map(r => r.request_id).join(", ")}`);
+        } else {
+            console.log("▶️ [WorkflowExecution] bulk resume matched 0 rows.");
+        }
+        return affected;
+    } catch (e) { console.error("❌ [WorkflowExecution] bulk resume failed:", e.message); return 0; }
 }
 
 async function completeWorkflowExecution(requestId) {
@@ -292,249 +430,193 @@ async function failWorkflowExecution(requestId, stage) {
     } catch (e) { console.error("❌ [WorkflowExecution] fail failed:", e.message); }
 }
 
-// ==========================================
-// 🏛️ ESB DOWNSTREAM SYSTEM CATALOG
-// ==========================================
-const GOV_SYSTEMS_BASE_URL = "http://localhost:4100";
-const GOV_SYSTEMS = {
-    "pfms-pao": { name: "PFMS PAO", supportsInterbank: true, supportsNeft: true },
-    "nefms-pmkisan": { name: "NeFMS & PM Kisan", supportsInterbank: true, supportsNeft: false },
-    "pfms-2": { name: "PFMS 2.0", supportsInterbank: true, supportsNeft: false },
-    "cgps": { name: "CGPS", supportsInterbank: true, supportsNeft: true },
-    "sbm": { name: "SBM", supportsInterbank: true, supportsNeft: false },
-    "pics": { name: "PICS", supportsInterbank: true, supportsNeft: false },
-    "sbms": { name: "SBMS", supportsInterbank: true, supportsNeft: true }
-};
-const VALID_TARGET_SYSTEMS = new Set(["cbs", ...Object.keys(GOV_SYSTEMS)]);
-function isGovTarget(targetSystem) {
-    return !!targetSystem && targetSystem !== "cbs" && Object.prototype.hasOwnProperty.call(GOV_SYSTEMS, targetSystem);
+async function recoverWorkflowExecution(requestId, stoppedAtStage) {
+    if (!pool) return;
+    try {
+        const stage = `RECOVERED_FROM_${stoppedAtStage || "UNKNOWN"}`;
+        await pool.request()
+            .input("request_id", sql.VarChar, requestId)
+            .input("stage", sql.VarChar, stage)
+            .query(`
+                UPDATE workflow_execution SET current_stage = @stage, status = 'RUNNING', resumed_at = GETDATE()
+                WHERE id = (SELECT TOP (1) id FROM workflow_execution WHERE request_id = @request_id AND status IN ('RUNNING','PAUSED') ORDER BY id DESC);
+            `);
+    } catch (e) { console.error("❌ [WorkflowExecution] recovery stamp failed:", e.message); }
 }
 
 // ==========================================
-// 🌐 UNIVERSAL TRANSLATION ENGINE (INBOUND & OUTBOUND)
+// ⏳ SYNCHRONOUS OUTCOME WAITER
 // ==========================================
-function transformIncoming(sourceSystem, rawPayload, contentType = "application/json") {
-    const ct = contentType.toLowerCase();
+async function waitForMessageOutcome(requestId, timeoutMs = 20000, pollIntervalMs = 300) {
+    if (!pool) return { outcome: "TIMEOUT" };
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+        try {
+            const processedResult = await pool.request().input("rid", sql.VarChar, requestId)
+                .query(`SELECT TOP (1) * FROM processed_messages WHERE request_id = @rid ORDER BY id DESC`);
+            if (processedResult.recordset[0]) {
+                return { outcome: "PROCESSED", record: processedResult.recordset[0] };
+            }
 
-    // 1. XML Integration
-    if (ct.includes("xml")) {
-        const xml = xmlParser.parse(rawPayload);
-        const req = xml.PFMSPaymentRequest || xml.Request || xml;
-        return {
-            request_id: req.RequestId || crypto.randomUUID(),
-            from: "PFMS_GOV_ACCOUNT",
-            to: req.Beneficiary?.AccountNumber || req.ToAccount || "UNKNOWN",
-            amount: Number(req.Payment?.Amount || req.Amount || 0),
-            transaction_type: req.Payment?.TransactionType || req.TransactionType || "INTERBANK",
-            source_system: sourceSystem || "xml-system"
-        };
+            const dlqResult = await pool.request().input("rid", sql.VarChar, requestId)
+                .query(`SELECT TOP (1) * FROM dead_letter_messages WHERE request_id = @rid ORDER BY id DESC`);
+            if (dlqResult.recordset[0]) {
+                return { outcome: "DLQ", record: dlqResult.recordset[0] };
+            }
+        } catch (e) { /* transient poll error */ }
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
     }
-
-    // 2. CSV Integration (Format: RequestId,From,To,Amount)
-    if (ct.includes("csv")) {
-        const rows = rawPayload.trim().split('\n');
-        const data = rows[0].split(',');
-        return {
-            request_id: data[0] || crypto.randomUUID(),
-            from: data[1] || "UNKNOWN",
-            to: data[2] || "UNKNOWN",
-            amount: Number(data[3] || 0),
-            transaction_type: "BATCH",
-            source_system: sourceSystem || "csv-system"
-        };
-    }
-
-    // 3. ISO-8583 (Mock Format parsing for cards)
-    if (ct.includes("iso8583")) {
-        return {
-            request_id: "ISO-" + crypto.randomUUID().substring(0,6),
-            from: "ISO_CARD_ACC",
-            to: "MERCHANT_ACC",
-            amount: 100.00,
-            transaction_type: "POS",
-            source_system: sourceSystem || "iso-network"
-        };
-    }
-
-    // 4. Form URL-Encoded (Format: request_id=...&routing_key=...&from=...&to=...&amount=...)
-    // Matches the dashboard's "Form URL-Encoded" raw-sender preset.
-    if (ct.includes("x-www-form-urlencoded")) {
-        const params = new URLSearchParams(typeof rawPayload === "string" ? rawPayload : "");
-        return {
-            request_id: params.get("request_id") || crypto.randomUUID(),
-            from: params.get("from") || "UNKNOWN",
-            to: params.get("to") || "UNKNOWN",
-            amount: Number(params.get("amount") || 0),
-            transaction_type: "FORM",
-            source_system: sourceSystem || "form-system"
-        };
-    }
-
-    // 5. Plain Text pipe-delimited (Format: FROM:x|TO:y|AMOUNT:z|ROUTING:key)
-    // Matches the dashboard's "Plain Text" raw-sender preset.
-    if (ct.includes("text/plain")) {
-        const fields = {};
-        String(rawPayload || "").split("|").forEach((part) => {
-            const [key, ...rest] = part.split(":");
-            if (key) fields[key.trim().toUpperCase()] = rest.join(":").trim();
-        });
-        return {
-            request_id: fields.REQUEST_ID || crypto.randomUUID(),
-            from: fields.FROM || "UNKNOWN",
-            to: fields.TO || "UNKNOWN",
-            amount: Number(fields.AMOUNT || 0),
-            transaction_type: "PLAINTEXT",
-            source_system: sourceSystem || "text-system"
-        };
-    }
-
-    // 6. JSON / Default Mapping
-    const parsed = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
-    if (sourceSystem === "nefms-pmkisan") {
-        return { request_id: parsed.request_id, from: "NEFMS", to: parsed.workerAccount, amount: parsed.amountToCredit, transaction_type: "INTERBANK", source_system: sourceSystem };
-    }
-    return parsed;
-}
-
-function transformOutgoing(system, cbsResponse, contentType = "application/json") {
-    const ct = contentType.toLowerCase();
-
-    // 1. XML Response Build
-    if (ct.includes("xml")) {
-        return create({version:"1.0"})
-            .ele("Response")
-            .ele("TransactionId").txt(cbsResponse.txn_id || "TXN_UNKNOWN").up()
-            .ele("Status").txt(cbsResponse.status || "COMPLETED").up()
-            .end({prettyPrint:true});
-    }
-
-    // 2. CSV Response Build
-    if (ct.includes("csv")) {
-        return `txn_id,status\n${cbsResponse.txn_id || "TXN_UNKNOWN"},${cbsResponse.status || "COMPLETED"}`;
-    }
-
-    // 3. ISO-8583 Response Build
-    if (ct.includes("iso8583")) {
-        return `[ISO-8583-RESPONSE: ID=${cbsResponse.txn_id} | STATUS=${cbsResponse.status}]`;
-    }
-
-    // 4. JSON / Default
-    return cbsResponse;
+    return { outcome: "TIMEOUT" };
 }
 
 // ==========================================
-// 🏦 ISO 20022 ADAPTER (SIMULATION LOGGING)
+// 🌐 LOCAL PRE-QUEUE EXTRACTION
 // ==========================================
-function formatToISO20022(payload, requestId) {
-    const amount = Number(payload.amount || 0).toFixed(2);
-    const timestamp = new Date().toISOString();
-    return `<?xml version="1.0" encoding="UTF-8"?>
-<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pain.001.001.09">
-  <CstmrCdtTrfInitn>
-    <GrpHdr><MsgId>${requestId}</MsgId><CreDtTm>${timestamp}</CreDtTm><NbOfTxs>1</NbOfTxs></GrpHdr>
-    <PmtInf><PmtInfId>${requestId}</PmtInfId><PmtMtd>TRF</PmtMtd><Dbtr><Id>${payload.from}</Id></Dbtr>
-      <CdtTrfTxInf><Amt><InstdAmt Ccy="INR">${amount}</InstdAmt></Amt><Cdtr><Id>${payload.to}</Id></Cdtr></CdtTrfTxInf>
-    </PmtInf>
-  </CstmrCdtTrfInitn>
-</Document>`;
+function firstDefined(...candidates) {
+    for (const c of candidates) {
+        if (c !== undefined && c !== null && c !== "") return c;
+    }
+    return undefined;
+}
+
+function extractLocalFields(rawPayload, contentType) {
+    const ct = (contentType || "").toLowerCase();
+    try {
+        if (ct.includes("api")) {
+            const bodyMatch = String(rawPayload || "").split(/\r?\n/);
+            const bodyIdx = bodyMatch.findIndex((l) => l.trim().toUpperCase() === "BODY");
+            let bodyJson = {};
+            if (bodyIdx !== -1) {
+                try { bodyJson = JSON.parse(bodyMatch.slice(bodyIdx + 1).join("\n").trim() || "{}"); } catch (e) { bodyJson = {}; }
+            } else {
+                try { bodyJson = JSON.parse(rawPayload || "{}"); } catch (e) { bodyJson = {}; }
+            }
+            return {
+                request_id: firstDefined(bodyJson.request_id, bodyJson.txnId, bodyJson.transactionId),
+                from: firstDefined(bodyJson.from, bodyJson.debitAccount, bodyJson.sourceAccount),
+                to: firstDefined(bodyJson.to, bodyJson.creditAccount, bodyJson.targetAccount),
+                amount: firstDefined(bodyJson.amount, bodyJson.txnAmount)
+            };
+        }
+        if (ct.includes("xml")) {
+            const reqIdMatch = rawPayload.match(/<(?:RequestId|MsgId|TxnRef)>([^<]+)<\/(?:RequestId|MsgId|TxnRef)>/i);
+            const fromMatch = rawPayload.match(/<(?:SourceAccount|DebitAcc)>([^<]+)<\/(?:SourceAccount|DebitAcc)>/i);
+            const toMatch = rawPayload.match(/<(?:TargetAccount|CreditAcc|BeneficiaryAcc)>([^<]+)<\/(?:TargetAccount|CreditAcc|BeneficiaryAcc)>/i);
+            const amtMatch = rawPayload.match(/<(?:TotalAmount|Amount|Value)>([^<]+)<\/(?:TotalAmount|Amount|Value)>/i);
+            return { request_id: reqIdMatch?.[1], from: fromMatch?.[1], to: toMatch?.[1], amount: amtMatch?.[1] };
+        }
+        if (ct.includes("csv")) {
+            const firstRow = String(rawPayload || "").trim().split("\n")[0] || "";
+            const delimiter = firstRow.includes("|") ? "|" : firstRow.includes(";") ? ";" : ",";
+            const data = firstRow.split(delimiter);
+            return { request_id: data[0], from: data[1], to: data[2], amount: data[3] };
+        }
+        if (ct.includes("x-www-form-urlencoded")) {
+            const params = new URLSearchParams(typeof rawPayload === "string" ? rawPayload : "");
+            return { request_id: params.get("request_id"), from: params.get("from"), to: params.get("to"), amount: params.get("amount") };
+        }
+        if (ct.includes("text/plain")) {
+            const fields = {};
+            String(rawPayload || "").split("|").forEach((part) => {
+                const [key, ...rest] = part.split(":");
+                if (key) fields[key.trim().toUpperCase()] = rest.join(":").trim();
+            });
+            return { request_id: fields.REQUEST_ID, from: fields.FROM, to: fields.TO, amount: fields.AMOUNT };
+        }
+        const parsed = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
+        const nested = parsed.payload || {};
+        return {
+            request_id: firstDefined(parsed.request_id, parsed.txnId, parsed.transactionId),
+            from: firstDefined(parsed.from, parsed.debitAccount, parsed.sourceAccount, nested.from),
+            to: firstDefined(parsed.to, parsed.creditAccount, parsed.targetAccount, nested.to),
+            amount: firstDefined(parsed.amount, parsed.txnAmount, nested.amount)
+        };
+    } catch (e) {
+        return { request_id: undefined, from: undefined, to: undefined, amount: undefined, _error: e.message };
+    }
 }
 
 // ==========================================
-// 🔌 CIRCUIT BREAKERS & PROBERS (CBS + GOV)
+// 🔌 CIRCUIT BREAKER
 // ==========================================
-async function callCoreBankingSystemTransferApi(params) {
-    const { payload, requestId } = params;
-    console.log(`🏦 [ISO Adapter] JSON → ISO Formatter → CBS | Request ID: ${requestId}\n${formatToISO20022(payload, requestId)}`);
-    return await axios.post("http://localhost:4000/transfer", payload, { timeout: 4000, headers: { "X-Request-ID": requestId } });
+function isBusinessError(err) {
+    if (!err || !err.response) return false;
+    if (err.response.status === 422 || err.response.status === 400) return true;
+    try {
+        const bodyText = JSON.stringify(err.response.data || {}).toLowerCase();
+        return /insufficient|low balance|not enough funds|balance too low|does not exist|invalid account|account not found|no such account/.test(bodyText);
+    } catch (e) {
+        return false;
+    }
 }
 
-const cbsCircuitBreaker = new CircuitBreaker(callCoreBankingSystemTransferApi, {
-    timeout: 5000, errorThresholdPercentage: 50, resetTimeout: 99999999, volumeThreshold: 2,
+async function callESB(params) {
+    const { rawPayload, contentType, requestId, targetSystemHint, routingKeyHint } = params;
+    const channel = resolveEsbChannel(contentType);
+    const url = ESB_CHANNELS[channel];
+    console.log(`🏛️ [ESB Gateway] Forwarding Request ID ${requestId} to ${url} (channel='${channel}', content-type='${contentType}')`);
+    return await axios.post(url, rawPayload, {
+        timeout: 8000,
+        headers: {
+            "Content-Type": contentType || "application/json",
+            "X-Request-ID": requestId,
+            ...(targetSystemHint ? { "X-Target-System": targetSystemHint } : {}),
+            ...(routingKeyHint ? { "X-Routing-Key": routingKeyHint } : {})
+        }
+    });
+}
+
+const esbCircuitBreaker = new CircuitBreaker(callESB, {
+    timeout: 9000, errorThresholdPercentage: 50, resetTimeout: 99999999, volumeThreshold: 2,
     rollingCountTimeout: 30000, rollingCountBuckets: 10,
-    errorFilter: (err) => err.response && err.response.status === 422
+    errorFilter: (err) => isBusinessError(err)
 });
 
 let currentBreakerState = "CLOSED";
 let halfOpenProbeInFlight = false;
 
-cbsCircuitBreaker.on("open", () => { currentBreakerState = "OPEN"; console.log("🚨 [CBS BREAKER] >>> OPEN <<<"); });
-cbsCircuitBreaker.on("close", () => { currentBreakerState = "CLOSED"; console.log("🟢 [CBS BREAKER] >>> CLOSED <<<"); });
-cbsCircuitBreaker.on("halfOpen", () => { currentBreakerState = "HALF-OPEN"; console.log("⚠️ [CBS BREAKER] >>> HALF-OPEN <<<"); });
+esbCircuitBreaker.on("open", () => { currentBreakerState = "OPEN"; console.log("🚨 [ESB BREAKER] >>> OPEN <<<"); });
+esbCircuitBreaker.on("close", () => { currentBreakerState = "CLOSED"; console.log("🟢 [ESB BREAKER] >>> CLOSED <<<"); });
+esbCircuitBreaker.on("halfOpen", () => { currentBreakerState = "HALF-OPEN"; console.log("⚠️ [ESB BREAKER] >>> HALF-OPEN <<<"); });
 
-async function callGovSystemTransferApi(params) {
-    const { targetSystem, payload, requestId, transactionType } = params;
-    console.log(`🏛️ [ISO Adapter] JSON → ISO Formatter → ${targetSystem} | Request ID: ${requestId}\n${formatToISO20022(payload, requestId)}`);
-    return await axios.post(`${GOV_SYSTEMS_BASE_URL}/${targetSystem}/transfer`, payload, {
-        timeout: 4000, headers: { "X-Request-ID": requestId, "X-Transaction-Type": (transactionType || "INTERBANK").toString().toUpperCase() }
-    });
-}
+const ESB_HEALTH_PATH = process.env.ESB_HEALTH_PATH || "/health";
 
-const govCircuitBreaker = new CircuitBreaker(callGovSystemTransferApi, {
-    timeout: 5000, errorThresholdPercentage: 50, resetTimeout: 99999999, volumeThreshold: 2,
-    rollingCountTimeout: 30000, rollingCountBuckets: 10,
-    errorFilter: (err) => err.response && err.response.status === 422
-});
-
-let govBreakerState = "CLOSED";
-let govHalfOpenProbeInFlight = false;
-
-govCircuitBreaker.on("open", () => { govBreakerState = "OPEN"; console.log("🚨 [GOV BREAKER] >>> OPEN <<<"); });
-govCircuitBreaker.on("close", () => { govBreakerState = "CLOSED"; console.log("🟢 [GOV BREAKER] >>> CLOSED <<<"); });
-govCircuitBreaker.on("halfOpen", () => { govBreakerState = "HALF-OPEN"; console.log("⚠️ [GOV BREAKER] >>> HALF-OPEN <<<"); });
-
-async function fireTargetSystem(targetSystem, params) {
-    if (targetSystem === "cbs" || !targetSystem) return cbsCircuitBreaker.fire(params);
-    if (!isGovTarget(targetSystem)) throw new Error(`Unroutable target_system: ${targetSystem}`);
-    return govCircuitBreaker.fire({ ...params, targetSystem });
-}
-
-// --- Probers ---
-setInterval(async () => {
+async function probeEsbOnce() {
     try {
-        await axios.get("http://localhost:4000/accounts", { timeout: 1000 });
+        await axios.get(`${ESB_BASE_URL}${ESB_HEALTH_PATH}`, { timeout: 2000 });
+        return { up: true };
+    } catch (e) {
+        if (e.response) return { up: true, note: `responded ${e.response.status} on ${ESB_HEALTH_PATH}` };
+        return { up: false, reason: e.code || e.message };
+    }
+}
+
+setInterval(async () => {
+    const result = await probeEsbOnce();
+    if (result.up) {
         if (currentBreakerState === "OPEN") {
-            console.log("🏥 [Prober 1.5s] CBS reachable again — moving to HALF-OPEN.");
+            console.log(`🏥 [Prober 1.5s] ESB reachable again — moving to HALF-OPEN.`);
             currentBreakerState = "HALF-OPEN";
         }
-    } catch (e) {
+    } else {
         if (currentBreakerState !== "OPEN") {
-            console.log("🚨 [Prober 1.5s] CBS Server verified OFFLINE. Forcing circuit breaker OPEN.");
-            cbsCircuitBreaker.open();
+            console.log(`🚨 [Prober 1.5s] ESB verified OFFLINE (${result.reason}). Forcing circuit breaker OPEN.`);
+            esbCircuitBreaker.open();
             currentBreakerState = "OPEN";
             halfOpenProbeInFlight = false;
         }
     }
 }, 1500);
 
-function armGovHealthProber() {
-    setInterval(async () => {
-        try {
-            await axios.get(`${GOV_SYSTEMS_BASE_URL}/systems`, { timeout: 1000 });
-            if (govBreakerState === "OPEN") {
-                console.log("🏥 [Gov Prober 1.5s] Gov-systems service reachable again — moving to HALF-OPEN.");
-                govBreakerState = "HALF-OPEN";
-            }
-        } catch (e) {
-            if (govBreakerState !== "OPEN") {
-                console.log("🚨 [Gov Prober 1.5s] Gov-systems verified OFFLINE. Forcing gov circuit breaker OPEN.");
-                govCircuitBreaker.open();
-                govBreakerState = "OPEN";
-                govHalfOpenProbeInFlight = false;
-            }
-        }
-    }, 1500);
-}
-
-// --- Half Open Probes (With Poison Pill Protection) ---
 async function runHalfOpenProbe() {
     if (!pool || currentBreakerState !== "HALF-OPEN" || halfOpenProbeInFlight) return;
-    if (engineState === "PAUSED") return; // 🕹️ orchestration gate
+    if (engineState === "PAUSED") return;
     halfOpenProbeInFlight = true;
     let claimed;
 
     try {
         const claimResult = await pool.request().query(`
-            WITH ProbeCandidate AS (SELECT TOP (1) id FROM messages WITH (UPDLOCK, ROWLOCK, READPAST) WHERE status IN ('PENDING', 'RETRYING') AND target_system = 'cbs' ORDER BY priority DESC, created_at ASC)
+            WITH ProbeCandidate AS (SELECT TOP (1) id FROM messages WITH (UPDLOCK, ROWLOCK, READPAST) WHERE status IN ('PENDING', 'RETRYING') ORDER BY priority DESC, created_at ASC)
             UPDATE messages SET status = 'PROCESSING', updated_at = GETDATE(), locked_by = 'HALF-OPEN-PROBE' OUTPUT inserted.* WHERE id IN (SELECT id FROM ProbeCandidate);
         `);
         claimed = claimResult.recordset[0];
@@ -542,30 +624,14 @@ async function runHalfOpenProbe() {
 
     if (!claimed) { halfOpenProbeInFlight = false; return; }
 
-    const data = safeParse(claimed.payload);
+    const rawIsBlank = !claimed.raw_payload || !String(claimed.raw_payload).trim();
 
-    // 🚀 POISON PILL CATCHER
-    // FIX: this block previously referenced undefined variables `workerName`,
-    // `msg`, and `targetSystem`, and checked `data.fromAccount`/`data.toAccount`
-    // instead of `data.from`/`data.to` (mismatched with the rest of the
-    // codebase's canonical payload shape). That caused a ReferenceError the
-    // moment a malformed payload hit this half-open CBS probe path, which
-    // silently crashed the probe (caught by the outer try/catch further down
-    // only if it happened to be inside one — here it wasn't, so it would
-    // throw uncaught inside the async interval callback). It also never
-    // reset `halfOpenProbeInFlight` back to false on this path, permanently
-    // wedging the probe after the first poison pill. Fixed below to use the
-    // in-scope `claimed`/`data` variables, the correct field names, and to
-    // properly reset the in-flight flag before returning.
-    if (!data || !data.from || !data.to || !data.amount) {
-        console.log(`☠️ [Half-Open Probe] POISON PILL DETECTED: Invalid payload for Request ID ${claimed.request_id}. Routing to DLQ.`);
+    if (rawIsBlank) {
+        console.log(`☠️ [Half-Open Probe] POISON PILL: Empty payload for Request ID ${claimed.request_id}. Routing to DLQ.`);
         try {
             await pool.request()
-                .input("original_id", sql.Int, claimed.id)
-                .input("request_id", sql.VarChar, claimed.request_id)
-                .input("payload", sql.NVarChar, claimed.payload || "{}")
-                .input("error", sql.NVarChar, "Structural Error: Missing 'from', 'to', or 'amount'.")
-                .input("target_system", sql.VarChar, "cbs")
+                .input("original_id", sql.Int, claimed.id).input("request_id", sql.VarChar, claimed.request_id).input("payload", sql.NVarChar, claimed.payload || "{}")
+                .input("error", sql.NVarChar, "Structural Error: Empty payload.").input("target_system", sql.VarChar, claimed.target_system || "cbs")
                 .query(`SET XACT_ABORT ON; BEGIN TRANSACTION; INSERT INTO dead_letter_messages (original_message_id, request_id, payload, error_message, target_system) VALUES (@original_id, @request_id, @payload, @error, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
         } catch (dlqErr) {}
         await failWorkflowExecution(claimed.request_id, "POISON_PILL_DLQ");
@@ -574,89 +640,64 @@ async function runHalfOpenProbe() {
     }
 
     try {
-        const response = await callCoreBankingSystemTransferApi({ payload: { from: String(data.from), to: String(data.to), amount: Number(data.amount) }, requestId: claimed.request_id });
+        const response = await callESB({ rawPayload: claimed.raw_payload, contentType: claimed.content_type, requestId: claimed.request_id, targetSystemHint: claimed.target_system });
         await pool.request()
-            .input("original_id", claimed.id).input("request_id", claimed.request_id).input("payload", JSON.stringify(data)).input("cbs_response", JSON.stringify(response.data)).input("target_system", "cbs")
-            .query(`BEGIN TRANSACTION; INSERT INTO processed_messages (original_message_id, request_id, payload, cbs_response, target_system) VALUES (@original_id, @request_id, @payload, @cbs_response, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
-        console.log(`✅ [Half-Open Probe] CBS confirmed healthy. Closing circuit breaker.`);
+            .input("original_id", claimed.id).input("request_id", claimed.request_id).input("payload", claimed.payload).input("cbs_response", typeof response.data === "string" ? response.data : JSON.stringify(response.data))
+            .input("target_system", claimed.target_system || "cbs").input("esb_channel", resolveEsbChannel(claimed.content_type))
+            .query(`BEGIN TRANSACTION; INSERT INTO processed_messages (original_message_id, request_id, payload, cbs_response, target_system, esb_channel) VALUES (@original_id, @request_id, @payload, @cbs_response, @target_system, @esb_channel); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
+        console.log(`✅ [Half-Open Probe] ESB confirmed healthy. Closing circuit breaker.`);
         await completeWorkflowExecution(claimed.request_id);
-        cbsCircuitBreaker.close();
+        esbCircuitBreaker.close();
         currentBreakerState = "CLOSED";
         halfOpenProbeInFlight = false;
     } catch (probeErr) {
-        await pool.request().input("id", sql.Int, claimed.id).query(`UPDATE messages SET status='PENDING', updated_at=GETDATE(), locked_by=NULL WHERE id=@id`);
-        cbsCircuitBreaker.open();
-        currentBreakerState = "OPEN";
+        const isConnectivityFailure = !probeErr.response;
+        const businessError = isBusinessError(probeErr);
+        const retry = (claimed.retry_count || 0) + 1;
+        const errorReason = probeErr.response?.data?.message || probeErr.response?.data?.error || probeErr.message;
+
+        if (!isConnectivityFailure && (businessError || retry >= 3)) {
+            try {
+                await pool.request()
+                    .input("original_id", sql.Int, claimed.id).input("request_id", sql.VarChar, claimed.request_id).input("payload", sql.NVarChar, claimed.payload || "{}")
+                    .input("error", sql.NVarChar, errorReason).input("target_system", sql.VarChar, claimed.target_system || "cbs")
+                    .query(`SET XACT_ABORT ON; BEGIN TRANSACTION; INSERT INTO dead_letter_messages (original_message_id, request_id, payload, error_message, target_system) VALUES (@original_id, @request_id, @payload, @error, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
+            } catch (dlqErr) {}
+            await failWorkflowExecution(claimed.request_id, "DLQ_" + (businessError ? "BUSINESS_ERROR" : "MAX_PROBE_RETRIES"));
+            esbCircuitBreaker.close();
+            currentBreakerState = "CLOSED";
+        } else {
+            await pool.request().input("id", sql.Int, claimed.id).input("retry", sql.Int, retry)
+                .query(`UPDATE messages SET status='PENDING', retry_count=@retry, updated_at=GETDATE(), locked_by=NULL WHERE id=@id`);
+            if (isConnectivityFailure) {
+                esbCircuitBreaker.open();
+                currentBreakerState = "OPEN";
+            }
+        }
         halfOpenProbeInFlight = false;
-    }
-}
-
-async function runGovHalfOpenProbe() {
-    if (!pool || govBreakerState !== "HALF-OPEN" || govHalfOpenProbeInFlight) return;
-    if (engineState === "PAUSED") return; // 🕹️ orchestration gate
-    govHalfOpenProbeInFlight = true;
-    let claimed;
-
-    try {
-        const claimResult = await pool.request().query(`
-            WITH ProbeCandidate AS (SELECT TOP (1) id FROM messages WITH (UPDLOCK, ROWLOCK, READPAST) WHERE status IN ('PENDING', 'RETRYING') AND target_system <> 'cbs' ORDER BY priority DESC, created_at ASC)
-            UPDATE messages SET status = 'PROCESSING', updated_at = GETDATE(), locked_by = 'GOV-HALF-OPEN-PROBE' OUTPUT inserted.* WHERE id IN (SELECT id FROM ProbeCandidate);
-        `);
-        claimed = claimResult.recordset[0];
-    } catch (claimErr) { govHalfOpenProbeInFlight = false; return; }
-
-    if (!claimed) { govHalfOpenProbeInFlight = false; return; }
-
-    const data = safeParse(claimed.payload);
-
-    // ☠️ POISON PILL CATCHER
-    if (!data || !data.from || !data.to || !data.amount) {
-        console.log(`☠️ [Gov Half-Open Probe] POISON PILL DETECTED: Request ID ${claimed.request_id}. Routing to DLQ.`);
-        await pool.request()
-            .input("original_id", sql.Int, claimed.id).input("request_id", sql.VarChar, claimed.request_id).input("payload", sql.NVarChar, claimed.payload || "{}")
-            .input("error", sql.NVarChar, "Structural Error: Missing 'from', 'to', or 'amount'.").input("target_system", sql.VarChar, claimed.target_system)
-            .query(`BEGIN TRANSACTION; INSERT INTO dead_letter_messages (original_message_id, request_id, payload, error_message, target_system) VALUES (@original_id, @request_id, @payload, @error, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
-        await failWorkflowExecution(claimed.request_id, "POISON_PILL_DLQ");
-        govHalfOpenProbeInFlight = false;
-        return;
-    }
-
-    try {
-        const response = await callGovSystemTransferApi({ targetSystem: claimed.target_system, payload: { from: String(data.from), to: String(data.to), amount: Number(data.amount) }, requestId: claimed.request_id });
-        await pool.request()
-            .input("original_id", claimed.id).input("request_id", claimed.request_id).input("payload", JSON.stringify(data)).input("cbs_response", JSON.stringify(response.data)).input("target_system", claimed.target_system)
-            .query(`BEGIN TRANSACTION; INSERT INTO processed_messages (original_message_id, request_id, payload, cbs_response, target_system) VALUES (@original_id, @request_id, @payload, @cbs_response, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
-        console.log(`✅ [Gov Half-Open Probe] ${claimed.target_system} confirmed healthy. Closing gov circuit breaker.`);
-        await completeWorkflowExecution(claimed.request_id);
-        govCircuitBreaker.close();
-        govBreakerState = "CLOSED";
-        govHalfOpenProbeInFlight = false;
-    } catch (probeErr) {
-        await pool.request().input("id", sql.Int, claimed.id).query(`UPDATE messages SET status='PENDING', updated_at=GETDATE(), locked_by=NULL WHERE id=@id`);
-        govCircuitBreaker.open();
-        govBreakerState = "OPEN";
-        govHalfOpenProbeInFlight = false;
     }
 }
 
 const limiter = new Bottleneck({ maxConcurrent: 5, minTime: 50 });
 
 // ==========================================
-// 💓 WATCHDOGS (HEARTBEAT & TTL)
+// 💓 WATCHDOGS
 // ==========================================
 const HEARTBEAT_INTERVAL_MS = 2000;
 const HEARTBEAT_STALE_SECONDS = 10;
-const EXPIRY_WATCHDOG_INTERVAL_MS = 5000;
 
 async function reapStaleWorkerMessages() {
     if (!pool) return;
     try {
         const result = await pool.request().input("stale", sql.Int, HEARTBEAT_STALE_SECONDS).query(`
             UPDATE messages SET status = 'RETRYING', locked_by = NULL, updated_at = GETDATE()
-            OUTPUT inserted.id, inserted.request_id, deleted.locked_by AS previous_worker
+            OUTPUT inserted.id, inserted.request_id, deleted.locked_by AS previous_worker, deleted.workflow_stage AS previous_stage
             WHERE status = 'PROCESSING' AND updated_at < DATEADD(SECOND, -@stale, GETDATE());
         `);
-        result.recordset.forEach(row => console.log(`💔 [Watchdog] "${row.previous_worker}" died. Reassigning msg ${row.request_id}`));
+        for (const row of result.recordset) {
+            const stoppedAt = row.previous_stage || "UNKNOWN";
+            await recoverWorkflowExecution(row.request_id, stoppedAt);
+        }
     } catch (e) { }
 }
 
@@ -674,120 +715,89 @@ async function reapExpiredMessages() {
     } catch (e) { }
 }
 
-function resolveTtlFromRoutingKey(routingKey) { return 3600; } // Default 1 hr
-
 // ==========================================
-// ⚙️ ASYNCHRONOUS WORKER THREAD ENGINE
+// ⚙️ ASYNCHRONOUS WORKER
 // ==========================================
 async function processMessage(msg, workerName) {
-    const targetSystem = msg.target_system || "cbs";
-    const breakerState = targetSystem === "cbs" ? currentBreakerState : govBreakerState;
-
-    if (breakerState === "OPEN") {
+    if (currentBreakerState === "OPEN") {
         await pool.request().input("id", sql.Int, msg.id).query(`UPDATE messages SET status='PENDING', updated_at=GETDATE() WHERE id=@id`);
         return;
     }
 
-    // 🕹️ Stage checkpoint: CLAIMED
+    let currentStage = "RECEIVED";
+
+    if (engineState === "PAUSED") {
+        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, currentStage)
+            .query(`UPDATE messages SET status='PENDING', updated_at=GETDATE(), locked_by=NULL, workflow_stage='RATE_LIMITED_PAUSED', paused_at_stage=@stage WHERE id=@id`);
+        await pauseWorkflowExecution(msg.request_id);
+        return;
+    }
+
     try {
-        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "CLAIMED")
-            .query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
+        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "CLAIMED").query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
     } catch (e) { }
     await updateWorkflowStage(msg.request_id, "CLAIMED");
+    currentStage = "CLAIMED";
 
-    const data = safeParse(msg.payload);
+    const rawIsBlank = !msg.raw_payload || !String(msg.raw_payload).trim();
 
-    // 🚀 POISON PILL CATCHER
-    if (!data || !data.from || !data.to || !data.amount) {
-        console.log(`☠️ [${workerName}] POISON PILL DETECTED: Invalid payload for Request ID ${msg.request_id}. Routing to DLQ.`);
+    if (rawIsBlank) {
         try {
             await pool.request()
                 .input("original_id", sql.Int, msg.id).input("request_id", sql.VarChar, msg.request_id).input("payload", sql.NVarChar, msg.payload || "{}")
-                .input("error", sql.NVarChar, "Structural Error: Missing 'from', 'to', or 'amount'.").input("target_system", sql.VarChar, targetSystem)
+                .input("error", sql.NVarChar, "Structural Error: Empty payload.").input("target_system", sql.VarChar, msg.target_system || "cbs")
                 .query(`BEGIN TRANSACTION; INSERT INTO dead_letter_messages (original_message_id, request_id, payload, error_message, target_system) VALUES (@original_id, @request_id, @payload, @error, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
         } catch (dlqErr) {}
         await failWorkflowExecution(msg.request_id, "POISON_PILL_DLQ");
         return;
     }
 
-    // 🕹️ Stage checkpoint: VALIDATED
     try {
-        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "VALIDATED")
-            .query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
+        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "VALIDATED").query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
     } catch (e) { }
     await updateWorkflowStage(msg.request_id, "VALIDATED");
+    currentStage = "VALIDATED";
 
     const retry = (msg.retry_count || 0) + 1;
     const heartbeatTimer = setInterval(async () => {
         try { await pool.request().input("id", sql.Int, msg.id).input("worker", sql.VarChar, workerName).query(`UPDATE messages SET updated_at=GETDATE(), locked_by=@worker WHERE id=@id AND status='PROCESSING'`); } catch (hbErr) { }
     }, HEARTBEAT_INTERVAL_MS);
 
-    // 🕹️ ORCHESTRATION CHECKPOINT — this is the exact point the documented
-    // pipeline diagram calls out: Rate Limiter -> Circuit Breaker -> ISO -> CBS.
-    // If the engine has been paused, we stop RIGHT HERE, hand the message
-    // back to the queue with its stage preserved, and never call the breaker
-    // or CBS/Gov systems. On resume, the worker loop reclaims it and re-enters
-    // processMessage, which will pick straight back up from this same gate.
-    if (engineState === "PAUSED") {
-        clearInterval(heartbeatTimer);
-        try {
-            await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "RATE_LIMITED_PAUSED")
-                .query(`UPDATE messages SET status='PENDING', updated_at=GETDATE(), locked_by=NULL, workflow_stage=@stage WHERE id=@id`);
-            console.log(`⏸️ [${workerName}] Engine PAUSED — checkpointed Request ID ${msg.request_id} before Circuit Breaker/CBS leg.`);
-        } catch (e) { }
-        await pauseWorkflowExecution(msg.request_id);
-        return;
-    }
-
-    // 🕹️ Stage checkpoint: entering Circuit Breaker / ISO / CBS leg
     try {
-        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "CIRCUIT_CHECK")
-            .query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
-    } catch (e) { }
-    await updateWorkflowStage(msg.request_id, "CIRCUIT_CHECK");
+        await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "ESB_DISPATCH").query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
+        await updateWorkflowStage(msg.request_id, "ESB_DISPATCH");
 
-    try {
-        const response = await fireTargetSystem(targetSystem, {
-            payload: { from: String(data.from), to: String(data.to), amount: Number(data.amount) },
+        const response = await esbCircuitBreaker.fire({
+            rawPayload: msg.raw_payload,
+            contentType: msg.content_type,
             requestId: msg.request_id,
-            transactionType: data.transaction_type
+            targetSystemHint: msg.target_system,
+            routingKeyHint: msg.routing_key
         });
 
-        // 🕹️ Stage checkpoint: CBS_CALLED / RESPONSE_RECEIVED
         try {
-            await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "RESPONSE_RECEIVED")
-                .query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
+            await pool.request().input("id", sql.Int, msg.id).input("stage", sql.VarChar, "RESPONSE_RECEIVED").query(`UPDATE messages SET workflow_stage=@stage WHERE id=@id`);
         } catch (e) { }
         await updateWorkflowStage(msg.request_id, "RESPONSE_RECEIVED");
 
-        const cbsResponseString = JSON.stringify(response.data);
-        const outgoingResponse = transformOutgoing(data.source_system, response.data, "application/xml");
-
-        if (data.source_system === "pfms-pao" || targetSystem === "pfms-pao") {
-            try {
-                await axios.post(`${GOV_SYSTEMS_BASE_URL}/pfms-pao/callback`, outgoingResponse, { headers: { "Content-Type": "application/xml", "X-Request-ID": msg.request_id } });
-                console.log(`🚀 [${workerName}] Delivered Response back to PFMS successfully.`);
-            } catch (deliverErr) { console.error(`⚠️ [${workerName}] Webhook unreachable.`); }
-        }
+        const esbResponseString = typeof response.data === "string" ? response.data : JSON.stringify(response.data);
 
         await pool.request()
-            .input("original_id", msg.id).input("request_id", msg.request_id).input("payload", JSON.stringify(data)).input("cbs_response", cbsResponseString).input("target_system", targetSystem)
-            .query(`BEGIN TRANSACTION; INSERT INTO processed_messages (original_message_id, request_id, payload, cbs_response, target_system, processed_at) VALUES (@original_id, @request_id, @payload, @cbs_response, @target_system, GETDATE()); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
+            .input("original_id", msg.id).input("request_id", msg.request_id).input("payload", msg.payload).input("cbs_response", esbResponseString)
+            .input("target_system", msg.target_system || "cbs").input("esb_channel", resolveEsbChannel(msg.content_type))
+            .query(`BEGIN TRANSACTION; INSERT INTO processed_messages (original_message_id, request_id, payload, cbs_response, target_system, esb_channel, processed_at) VALUES (@original_id, @request_id, @payload, @cbs_response, @target_system, @esb_channel, GETDATE()); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
 
-        console.log(`✨ [${workerName}] Finalized Transaction (${targetSystem}): ${msg.request_id}`);
         await completeWorkflowExecution(msg.request_id);
     } catch (err) {
-        const isBusinessError = err.response && err.response.status === 422;
-        const errorReason = err.response?.data?.message || err.message;
-        const liveBreakerState = targetSystem === "cbs" ? currentBreakerState : govBreakerState;
+        const businessError = isBusinessError(err);
+        const errorReason = err.response?.data?.message || err.response?.data?.error || err.message;
+        const liveBreakerState = currentBreakerState;
 
-        console.log(`❌ [${workerName}] Error handling Request ID ${msg.request_id} (${targetSystem}): ${errorReason}`);
-
-        if (isBusinessError || (retry >= 3 && liveBreakerState !== "OPEN")) {
+        if (businessError || (retry >= 3 && liveBreakerState !== "OPEN")) {
             await pool.request()
-                .input("original_id", sql.Int, msg.id).input("request_id", msg.request_id).input("payload", JSON.stringify(data)).input("error", sql.NVarChar, errorReason).input("target_system", targetSystem)
+                .input("original_id", sql.Int, msg.id).input("request_id", msg.request_id).input("payload", msg.payload).input("error", sql.NVarChar, errorReason).input("target_system", msg.target_system || "cbs")
                 .query(`BEGIN TRANSACTION; INSERT INTO dead_letter_messages (original_message_id, request_id, payload, error_message, target_system) VALUES (@original_id, @request_id, @payload, @error, @target_system); DELETE FROM messages WHERE id=@original_id; COMMIT TRANSACTION;`);
-            await failWorkflowExecution(msg.request_id, "DLQ_" + (isBusinessError ? "BUSINESS_ERROR" : "MAX_RETRIES"));
+            await failWorkflowExecution(msg.request_id, "DLQ_" + (businessError ? "BUSINESS_ERROR" : "MAX_RETRIES"));
         } else {
             const newStatus = (liveBreakerState === "OPEN") ? "PENDING" : "RETRYING";
             await pool.request().input("id", sql.Int, msg.id).input("retry", sql.Int, retry).input("status", sql.VarChar, newStatus).query(`UPDATE messages SET retry_count=@retry, status=@status, updated_at=GETDATE() WHERE id=@id`);
@@ -806,8 +816,6 @@ async function runReconciliationEngine() {
     try {
         const middlewareRecords = (await pool.request().input("lookback", sql.Int, 24).query(`SELECT id, request_id, payload, target_system FROM processed_messages WHERE reconciled_at IS NULL AND processed_at >= DATEADD(HOUR, -@lookback, GETDATE())`)).recordset;
         if (middlewareRecords.length === 0) return;
-
-        // Simplified sync for demo purposes
         for (const record of middlewareRecords) {
             await pool.request().input("id", sql.Int, record.id).query(`UPDATE processed_messages SET reconciled_at = GETDATE() WHERE id = @id`);
         }
@@ -815,101 +823,144 @@ async function runReconciliationEngine() {
 }
 
 // ==========================================
-// 🛠️ REST API ENDPOINTS (ESB & DASHBOARD)
+// 🛠️ REST API ENDPOINTS
 // ==========================================
-
-// 📥 /send — ASYNC QUEUED INGESTION (Supports all Content Types)
-app.post("/send", async (req, res) => {
+async function universalIngestHandler(req, res) {
+    const ackTimestamp = new Date().toISOString();
     const contentType = req.headers["content-type"] || "application/json";
-    // Defensive guard: even with the parser fix above, never trust req.body
-    // to be defined — a body-less request or an unanticipated edge case
-    // would otherwise crash the process here again.
     if (req.body === undefined || req.body === null) req.body = "";
-    const rawRequestId = contentType.includes("xml") ? req.headers["x-request-id"] : ((req.body && req.body.request_id) || req.headers["x-request-id"]);
+    const rawBodyText = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+
+    const local = extractLocalFields(rawBodyText, contentType);
+    const rawRequestId = local.request_id || req.headers["x-request-id"];
     const request_id = rawRequestId && String(rawRequestId).trim() ? String(rawRequestId).trim() : crypto.randomUUID();
 
+    res.setHeader("X-Transaction-ID", request_id);
+    res.setHeader("X-ACK-Timestamp", ackTimestamp);
+
+    let targetSystemHint = req.headers["x-target-system"] || (req.body && req.body.target_system) || "cbs";
+    let routing_key = req.headers["x-routing-key"] || (req.body && req.body.routing_key) || "generic.inbound";
+
+    const localPayloadJson = JSON.stringify({ ...local, request_id, source_system: targetSystemHint });
+
     try {
-        let sourceSystem = req.headers["x-target-system"] || req.body.target_system || "cbs";
-        let routing_key = req.headers["x-routing-key"] || req.body.routing_key || "generic.inbound";
-
-        // Route through universal translator
-        let canonicalPayload = transformIncoming(sourceSystem, req.body, contentType);
-
-        const target_system = VALID_TARGET_SYSTEMS.has(sourceSystem) ? sourceSystem : "cbs";
-        const finalPayload = JSON.stringify(canonicalPayload);
-        const targetAccount = canonicalPayload?.from ? String(canonicalPayload.from) : "GENERIC_ACC";
+        const targetAccount = local?.from ? String(local.from) : "GENERIC_ACC";
 
         await pool.request()
-            .input("request_id", sql.VarChar, request_id).input("routing_key", sql.VarChar, routing_key).input("payload", sql.NVarChar, finalPayload)
-            .input("account_number", sql.VarChar, targetAccount).input("target_system", sql.VarChar, target_system).input("ttlSeconds", sql.Int, 3600)
+            .input("request_id", sql.VarChar, request_id).input("routing_key", sql.VarChar, routing_key).input("payload", sql.NVarChar, localPayloadJson)
+            .input("raw_payload", sql.NVarChar, rawBodyText).input("content_type", sql.VarChar, contentType)
+            .input("account_number", sql.VarChar, targetAccount).input("target_system", sql.VarChar, targetSystemHint).input("ttlSeconds", sql.Int, 3600)
             .query(`
                 BEGIN TRANSACTION;
                 DECLARE @NextSeq INT;
                 SELECT @NextSeq = ISNULL(MAX(account_sequence_id), 0) + 1 FROM messages WITH (UPDLOCK, HOLDLOCK) WHERE account_number = @account_number;
-                INSERT INTO messages (request_id, routing_key, payload, status, retry_count, priority, account_number, account_sequence_id, target_system, workflow_stage, created_at, updated_at, expires_at)
-                VALUES (@request_id, @routing_key, @payload, 'PENDING', 0, 5, @account_number, @NextSeq, @target_system, 'RECEIVED', GETDATE(), GETDATE(), DATEADD(SECOND, @ttlSeconds, GETDATE()));
+                INSERT INTO messages (request_id, routing_key, payload, raw_payload, content_type, status, retry_count, priority, account_number, account_sequence_id, target_system, workflow_stage, created_at, updated_at, expires_at)
+                VALUES (@request_id, @routing_key, @payload, @raw_payload, @content_type, 'PENDING', 0, 5, @account_number, @NextSeq, @target_system, 'RECEIVED', GETDATE(), GETDATE(), DATEADD(SECOND, @ttlSeconds, GETDATE()));
                 COMMIT TRANSACTION;
             `);
-        await startWorkflowExecution(request_id, "RECEIVED");
-        res.json({ message: "Queued", request_id, target_system });
+        await startWorkflowExecution(request_id, engineState === "PAUSED" ? "RECEIVED_WHILE_PAUSED" : "RECEIVED", { request_id, ...local, channel: resolveEsbChannel(contentType) });
+        if (engineState === "PAUSED") await pauseWorkflowExecution(request_id);
+
+        if (String(req.query.async || "").toLowerCase() === "true") {
+            res.setHeader("X-Status", engineState === "PAUSED" ? "QUEUED_PAUSED" : "QUEUED");
+            return res.json({ message: "Queued", request_id, esb_channel: resolveEsbChannel(contentType), engine_status: engineState });
+        }
+
+        if (engineState === "PAUSED") {
+            res.setHeader("X-Status", "PAUSED");
+            return res.status(202).json({
+                message: "Engine is PAUSED",
+                request_id, engine_status: engineState, status_url: `/workflow/${request_id}`
+            });
+        }
+
+        const outcome = await waitForMessageOutcome(request_id, 20000, 300);
+
+        if (outcome.outcome === "PROCESSED") {
+            res.setHeader("X-Status", "SUCCESS");
+            res.setHeader("X-Processing-Complete", new Date().toISOString());
+            const formatted = outcome.record.cbs_response;
+            writeResponseToOutputFolder(request_id, null, contentType, formatted, true);
+            return res.type(contentType.includes("api") ? "text/plain" : contentType).send(formatted);
+        }
+
+        if (outcome.outcome === "DLQ") {
+            res.setHeader("X-Status", "FAILED");
+            res.setHeader("X-Processing-Complete", new Date().toISOString());
+            const errorPayload = JSON.stringify({ status: "FAILED", request_id, error: outcome.record.error_message, retry_count: outcome.record.retry_count });
+            writeResponseToOutputFolder(request_id, null, contentType, errorPayload, false);
+            return res.status(502).type("application/json").send(errorPayload);
+        }
+
+        deliverBackgroundResponseFile(request_id, contentType).catch(e => {});
+
+        res.setHeader("X-Status", "PROCESSING");
+        return res.status(202).json({ message: "Still processing", request_id, engine_status: engineState, status_url: `/workflow/${request_id}` });
     } catch (err) {
+        res.setHeader("X-Status", "REJECTED");
         if (err.number === 2601 || err.number === 2627) return res.status(409).json({ error: "Duplicate request_id" });
         res.status(500).json({ error: err.message });
     }
-});
+}
 
-// 🚀 /sync-transfer — SYNCHRONOUS UNIVERSAL FORMAT GATEWAY
-// Accepts XML, CSV, JSON -> JSON to CBS -> Translates CBS response back to requested format
+async function deliverBackgroundResponseFile(requestId, contentType) {
+    const outcome = await waitForMessageOutcome(requestId, 60000, 500);
+    if (outcome.outcome === "PROCESSED") {
+        writeResponseToOutputFolder(requestId, null, contentType, outcome.record.cbs_response, true);
+    } else if (outcome.outcome === "DLQ") {
+        const errorPayload = JSON.stringify({ status: "FAILED", request_id: requestId, error: outcome.record.error_message, retry_count: outcome.record.retry_count });
+        writeResponseToOutputFolder(requestId, null, contentType, errorPayload, false);
+    }
+}
+
+app.post(["/send", "/csv", "/json", "/xml", "/iso8583", "/plaintext", "/form-urlencoded", "/api"], universalIngestHandler);
+
 app.post(["/pfms/sync-transfer", "/sync-transfer"], async (req, res) => {
     let reqIdForLedger = null;
+    const contentType = req.headers["content-type"] || "application/json";
     try {
-        const contentType = req.headers["content-type"] || "application/json";
-        const sourceSystem = req.headers["x-target-system"] || "cbs";
         if (req.body === undefined || req.body === null) req.body = "";
-
-        // 1. Translate Any Format -> JSON
-        const canonicalPayload = transformIncoming(sourceSystem, req.body, contentType);
-        const reqId = canonicalPayload.request_id || crypto.randomUUID();
+        const rawBodyText = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+        const local = extractLocalFields(rawBodyText, contentType);
+        const reqId = local.request_id || crypto.randomUUID();
         reqIdForLedger = reqId;
-        console.log(`[Sync Flow] Converted ${contentType} to JSON for Request ID: ${reqId}`);
-        await startWorkflowExecution(reqId, "SYNC_RECEIVED");
 
-        // 2. Transmit to CBS Core
-        await updateWorkflowStage(reqId, "CIRCUIT_CHECK");
-        const response = await callCoreBankingSystemTransferApi({
-            payload: { from: String(canonicalPayload.from), to: String(canonicalPayload.to), amount: Number(canonicalPayload.amount) },
-            requestId: reqId
+        if (engineState === "PAUSED") {
+            await startWorkflowExecution(reqId, "REJECTED_ENGINE_PAUSED", local);
+            await failWorkflowExecution(reqId, "REJECTED_ENGINE_PAUSED");
+            const errBody = { status: "ENGINE_PAUSED", error: "Engine is PAUSED", request_id: reqId };
+            writeResponseToOutputFolder(reqId, null, contentType, errBody, false);
+            return res.status(503).json(errBody);
+        }
+
+        await startWorkflowExecution(reqId, "SYNC_RECEIVED", local);
+        await updateWorkflowStage(reqId, "ESB_DISPATCH");
+
+        const response = await esbCircuitBreaker.fire({
+            rawPayload: rawBodyText, contentType, requestId: reqId,
+            targetSystemHint: req.headers["x-target-system"], routingKeyHint: req.headers["x-routing-key"]
         });
         await updateWorkflowStage(reqId, "RESPONSE_RECEIVED");
 
-        // 3. Translate JSON -> Origin Format
-        const cbsResponseString = JSON.stringify(response.data);
-        const formattedResponse = transformOutgoing(sourceSystem, response.data, contentType);
-        console.log(`[Sync Flow] Converted CBS JSON back to ${contentType} for Request ID: ${reqId}`);
+        const esbResponseString = typeof response.data === "string" ? response.data : JSON.stringify(response.data);
 
-        // 4. Ledger Audit (Appears on Dashboard)
         await pool.request()
-            .input("request_id", sql.VarChar, reqId).input("routing_key", sql.VarChar, "sync.universal").input("payload", sql.NVarChar, JSON.stringify(canonicalPayload))
-            .input("cbs_response", sql.NVarChar, cbsResponseString).input("target_system", sql.VarChar, sourceSystem)
-            .query(`
-                INSERT INTO processed_messages (request_id, routing_key, payload, cbs_response, target_system, processed_at)
-                VALUES (@request_id, @routing_key, @payload, @cbs_response, @target_system, GETDATE());
-            `);
+            .input("request_id", sql.VarChar, reqId).input("routing_key", sql.VarChar, "sync.esb").input("payload", sql.NVarChar, JSON.stringify(local))
+            .input("cbs_response", sql.NVarChar, esbResponseString).input("target_system", sql.VarChar, req.headers["x-target-system"] || "cbs")
+            .input("esb_channel", sql.VarChar, resolveEsbChannel(contentType))
+            .query(`INSERT INTO processed_messages (request_id, routing_key, payload, cbs_response, target_system, esb_channel, processed_at) VALUES (@request_id, @routing_key, @payload, @cbs_response, @target_system, @esb_channel, GETDATE());`);
 
         await completeWorkflowExecution(reqId);
-        // 5. Respond
-        res.type(contentType).send(formattedResponse);
+        writeResponseToOutputFolder(reqId, null, contentType, esbResponseString, true);
+        res.type(contentType.toLowerCase().includes("api") ? "text/plain" : contentType).send(esbResponseString);
     } catch (err) {
-        console.error("[Sync Flow] Error:", err.message);
         if (reqIdForLedger) await failWorkflowExecution(reqIdForLedger, "SYNC_ERROR");
-        const ct = (req.headers["content-type"] || "").toLowerCase();
-        if (ct.includes("xml")) res.status(500).type("application/xml").send(`<Error><Message>${err.message}</Message></Error>`);
-        else if (ct.includes("csv")) res.status(500).type("text/csv").send(`error\n${err.message}`);
-        else res.status(500).json({ error: err.message });
+        const errBody = { error: err.message };
+        if (reqIdForLedger) writeResponseToOutputFolder(reqIdForLedger, null, contentType, errBody, false);
+        res.status(500).json(errBody);
     }
 });
 
-// Dashboard Monitoring APIs
 app.get("/processed", async (req, res) => { res.json((await pool.query("SELECT * FROM processed_messages ORDER BY processed_at DESC")).recordset); });
 app.get("/messages", async (req, res) => { res.json((await pool.query("SELECT * FROM messages")).recordset); });
 app.get("/stats", async (req, res) => {
@@ -917,82 +968,91 @@ app.get("/stats", async (req, res) => {
         const p = await pool.query("SELECT COUNT(*) c FROM messages WHERE status IN ('PENDING', 'RETRYING')");
         const pr = await pool.query("SELECT COUNT(*) c FROM processed_messages");
         const d = await pool.query("SELECT COUNT(*) c FROM dead_letter_messages");
-        res.json({ queue: p.recordset[0].c, processed: pr.recordset[0].c, dlq: d.recordset[0].c });
+        res.json({ queue: p.recordset[0].c, processed: pr.recordset[0].c, dlq: d.recordset[0].c, esb_breaker: currentBreakerState, esb_base_url: ESB_BASE_URL });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ==========================================
-// ☠️ DLQ MANAGEMENT ENDPOINTS (GET / RETRY / DELETE)
-// ==========================================
-
-// GET all DLQ entries
-app.get("/dlq", async (req, res) => {
+app.get("/reports/mis", async (req, res) => {
     try {
-        res.json((await pool.query("SELECT * FROM dead_letter_messages ORDER BY failed_at DESC")).recordset);
+        const daily = await pool.query(`
+            SELECT CAST(processed_at AS DATE) AS day, esb_channel, target_system, COUNT(*) AS count
+            FROM processed_messages WHERE processed_at >= DATEADD(DAY, -7, GETDATE())
+            GROUP BY CAST(processed_at AS DATE), esb_channel, target_system ORDER BY day DESC;
+        `);
+        const dlqDaily = await pool.query(`
+            SELECT CAST(failed_at AS DATE) AS day, target_system, COUNT(*) AS count
+            FROM dead_letter_messages WHERE failed_at >= DATEADD(DAY, -7, GETDATE())
+            GROUP BY CAST(failed_at AS DATE), target_system ORDER BY day DESC;
+        `);
+        res.json({ processed_by_day: daily.recordset, dlq_by_day: dlqDaily.recordset });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// GET one DLQ entry by id
+app.get("/health", async (req, res) => {
+    let dbOk = false, dbErr = null;
+    try { await pool.request().query("SELECT 1 AS ok"); dbOk = true; } catch (e) { dbErr = e.message; }
+    const esbResult = await probeEsbOnce();
+    res.json({
+        status: dbOk && esbResult.up ? "UP" : "DEGRADED",
+        db: dbOk ? "UP" : "DOWN", db_error: dbErr,
+        esb: esbResult.up ? "UP" : "DOWN", esb_target: `${ESB_BASE_URL}${ESB_HEALTH_PATH}`,
+        esb_breaker: currentBreakerState, engine: engineState
+    });
+});
+
+app.get("/dlq", async (req, res) => {
+    try { res.json((await pool.query("SELECT * FROM dead_letter_messages ORDER BY failed_at DESC")).recordset); }
+    catch (err) { res.status(500).json({ error: err.message }); }
+});
+
 app.get("/dlq/:id", async (req, res) => {
     try {
-        const result = await pool.request().input("id", sql.Int, req.params.id)
-            .query(`SELECT * FROM dead_letter_messages WHERE id = @id`);
+        const result = await pool.request().input("id", sql.Int, req.params.id).query(`SELECT * FROM dead_letter_messages WHERE id = @id`);
         if (!result.recordset[0]) return res.status(404).json({ error: "DLQ message not found" });
         res.json(result.recordset[0]);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// PUT /dlq/:id — inline edit of a DLQ record's payload (used by the "Save
-// Adjustments" button in the inspection modal, distinct from /dlq/:id/retry).
 app.put("/dlq/:id", async (req, res) => {
     try {
-        const dlqResult = await pool.request().input("id", sql.Int, req.params.id)
-            .query(`SELECT * FROM dead_letter_messages WHERE id = @id`);
+        const dlqResult = await pool.request().input("id", sql.Int, req.params.id).query(`SELECT * FROM dead_letter_messages WHERE id = @id`);
         if (!dlqResult.recordset[0]) return res.status(404).json({ error: "DLQ message not found" });
-
-        const payload = req.body && req.body.payload !== undefined
-            ? JSON.stringify(req.body.payload)
-            : dlqResult.recordset[0].payload;
-
-        await pool.request().input("id", sql.Int, req.params.id).input("payload", sql.NVarChar, payload)
-            .query(`UPDATE dead_letter_messages SET payload = @payload WHERE id = @id`);
-
+        const payload = req.body && req.body.payload !== undefined ? JSON.stringify(req.body.payload) : dlqResult.recordset[0].payload;
+        await pool.request().input("id", sql.Int, req.params.id).input("payload", sql.NVarChar, payload).query(`UPDATE dead_letter_messages SET payload = @payload WHERE id = @id`);
         res.json({ message: "DLQ payload updated", id: req.params.id });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// PUT /dlq/:id/retry — requeue a dead-lettered message back into the live pipeline.
-// Optionally accepts { payload: {...} } in the body to fix the message before retrying.
 app.put("/dlq/:id/retry", async (req, res) => {
     try {
-        const dlqResult = await pool.request().input("id", sql.Int, req.params.id)
-            .query(`SELECT * FROM dead_letter_messages WHERE id = @id`);
+        const dlqResult = await pool.request().input("id", sql.Int, req.params.id).query(`SELECT * FROM dead_letter_messages WHERE id = @id`);
         const dlqMsg = dlqResult.recordset[0];
         if (!dlqMsg) return res.status(404).json({ error: "DLQ message not found" });
 
         let payload = dlqMsg.payload;
-        if (req.body && req.body.payload) {
-            payload = JSON.stringify(req.body.payload);
-        }
+        if (req.body && req.body.payload) payload = JSON.stringify(req.body.payload);
 
         let targetAccount = "GENERIC_ACC";
         try { targetAccount = safeParse(payload)?.from ? String(safeParse(payload).from) : "GENERIC_ACC"; } catch (e) { }
-
         const target_system = dlqMsg.target_system || "cbs";
+
+        const rawForRequeue = payload;
+        const contentTypeForRequeue = "application/json";
 
         await pool.request()
             .input("dlq_id", sql.Int, dlqMsg.id).input("request_id", sql.VarChar, dlqMsg.request_id).input("routing_key", sql.VarChar, dlqMsg.routing_key || "dlq.retry")
-            .input("payload", sql.NVarChar, payload).input("account_number", sql.VarChar, targetAccount).input("target_system", sql.VarChar, target_system).input("ttlSeconds", sql.Int, 3600)
+            .input("payload", sql.NVarChar, payload).input("raw_payload", sql.NVarChar, rawForRequeue).input("content_type", sql.VarChar, contentTypeForRequeue)
+            .input("account_number", sql.VarChar, targetAccount).input("target_system", sql.VarChar, target_system).input("ttlSeconds", sql.Int, 3600)
             .query(`
                 BEGIN TRANSACTION;
                 DECLARE @NextSeq INT;
                 SELECT @NextSeq = ISNULL(MAX(account_sequence_id), 0) + 1 FROM messages WITH (UPDLOCK, HOLDLOCK) WHERE account_number = @account_number;
-                INSERT INTO messages (request_id, routing_key, payload, status, retry_count, priority, account_number, account_sequence_id, target_system, workflow_stage, created_at, updated_at, expires_at)
-                VALUES (@request_id, @routing_key, @payload, 'PENDING', 0, 5, @account_number, @NextSeq, @target_system, 'REQUEUED_FROM_DLQ', GETDATE(), GETDATE(), DATEADD(SECOND, @ttlSeconds, GETDATE()));
+                INSERT INTO messages (request_id, routing_key, payload, raw_payload, content_type, status, retry_count, priority, account_number, account_sequence_id, target_system, workflow_stage, created_at, updated_at, expires_at)
+                VALUES (@request_id, @routing_key, @payload, @raw_payload, @content_type, 'PENDING', 0, 5, @account_number, @NextSeq, @target_system, 'REQUEUED_FROM_DLQ', GETDATE(), GETDATE(), DATEADD(SECOND, @ttlSeconds, GETDATE()));
                 DELETE FROM dead_letter_messages WHERE id = @dlq_id;
                 COMMIT TRANSACTION;
             `);
-        await startWorkflowExecution(dlqMsg.request_id, "REQUEUED_FROM_DLQ");
+        await startWorkflowExecution(dlqMsg.request_id, "REQUEUED_FROM_DLQ", safeParse(payload));
         res.json({ message: "Requeued from DLQ", request_id: dlqMsg.request_id });
     } catch (err) {
         if (err.number === 2601 || err.number === 2627) return res.status(409).json({ error: "A message with this request_id is already queued" });
@@ -1000,83 +1060,76 @@ app.put("/dlq/:id/retry", async (req, res) => {
     }
 });
 
-// Front-end also calls POST /reprocess/:id (see app.js handleReprocessDlq) —
-// alias it onto the same retry logic as PUT /dlq/:id/retry so both paths work.
 app.post("/reprocess/:id", async (req, res) => {
     req.url = `/dlq/${req.params.id}/retry`;
     app._router.handle(req, res, () => res.status(404).json({ error: "Not found" }));
 });
 
-// DELETE /dlq/:id — permanently discard a dead-lettered message
 app.delete("/dlq/:id", async (req, res) => {
     try {
-        const result = await pool.request().input("id", sql.Int, req.params.id)
-            .query(`DELETE FROM dead_letter_messages WHERE id = @id`);
+        const result = await pool.request().input("id", sql.Int, req.params.id).query(`DELETE FROM dead_letter_messages WHERE id = @id`);
         if (result.rowsAffected[0] === 0) return res.status(404).json({ error: "DLQ message not found" });
         res.json({ message: "Deleted from DLQ", id: req.params.id });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// ==========================================
-// 🕹️ WORKFLOW ORCHESTRATION ENDPOINTS (START / STOP / RESUME)
-// ==========================================
-
-// Pause the whole pipeline. Workers stop claiming new messages, and any
-// message that is in flight will be checkpointed just before the Circuit
-// Breaker / ISO / CBS leg and handed back to the queue instead of executing.
 app.post("/engine/pause", async (req, res) => {
     await setEngineState("PAUSED");
-    await pauseAllRunningWorkflowExecutions();
+    const workflowsPaused = await pauseAllRunningWorkflowExecutions();
     console.log("⏸️ [Engine] Orchestration PAUSED by user.");
-    res.json({ status: engineState });
+    res.json({ status: engineState, workflow_executions_paused: workflowsPaused });
 });
 
-// Resume the pipeline. Workers begin claiming again; any message that was
-// checkpointed resumes from its saved workflow_stage instead of restarting.
 app.post("/engine/resume", async (req, res) => {
     await setEngineState("RUNNING");
-    await resumeAllPausedWorkflowExecutions();
+    const workflowsResumed = await resumeAllPausedWorkflowExecutions();
     console.log("▶️ [Engine] Orchestration RESUMED by user.");
-    res.json({ status: engineState });
+    res.json({ status: engineState, workflow_executions_resumed: workflowsResumed });
 });
 
-app.get("/engine/status", (req, res) => {
-    res.json({ status: engineState });
-});
+app.get("/engine/status", (req, res) => { res.json({ status: engineState, esb_breaker: currentBreakerState, esb_base_url: ESB_BASE_URL }); });
 
-// Snapshot of every in-flight message with its current stage — feeds the
-// pipeline visual (Validation -> ESB -> Queue -> Worker -> Rate Limiter ->
-// Circuit Breaker -> ISO -> CBS -> Response -> Reconciliation -> Completed).
 app.get("/workflow", async (req, res) => {
     try {
-        const result = await pool.query(`SELECT request_id, status, workflow_stage, target_system, retry_count, locked_by, updated_at FROM messages ORDER BY updated_at DESC`);
+        const result = await pool.query(`SELECT request_id, status, workflow_stage, paused_at_stage, target_system, esb_channel, retry_count, locked_by, updated_at FROM messages ORDER BY updated_at DESC`);
         res.json({ engine_status: engineState, messages: result.recordset });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.get("/workflow/:requestId", async (req, res) => {
     try {
-        const result = await pool.request().input("rid", sql.VarChar, req.params.requestId)
-            .query(`SELECT * FROM messages WHERE request_id = @rid`);
+        const result = await pool.request().input("rid", sql.VarChar, req.params.requestId).query(`SELECT * FROM messages WHERE request_id = @rid`);
         if (!result.recordset[0]) return res.status(404).json({ error: "Not found" });
         res.json({ engine_status: engineState, ...result.recordset[0] });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
-// 🧾 GET /workflow-execution — full lifecycle ledger from the workflow_execution
-// table (started / paused / resumed / completed / failed per request_id).
 app.get("/workflow-execution", async (req, res) => {
-    try {
-        const result = await pool.query(`SELECT * FROM workflow_execution ORDER BY id DESC`);
-        res.json(result.recordset);
-    } catch (err) { res.status(500).json({ error: err.message }); }
+    try { res.json((await pool.query(`SELECT * FROM workflow_execution ORDER BY id DESC`)).recordset); }
+    catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 app.get("/workflow-execution/:requestId", async (req, res) => {
     try {
-        const result = await pool.request().input("rid", sql.VarChar, req.params.requestId)
-            .query(`SELECT * FROM workflow_execution WHERE request_id = @rid ORDER BY id DESC`);
+        const result = await pool.request().input("rid", sql.VarChar, req.params.requestId).query(`SELECT * FROM workflow_execution WHERE request_id = @rid ORDER BY id DESC`);
         res.json(result.recordset);
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get("/responses", (req, res) => {
+    try {
+        const listDir = (dir) => fs.existsSync(dir) ? fs.readdirSync(dir).map((name) => ({ name, path: path.join(dir, name) })) : [];
+        res.json({ processed: listDir(RESPONSE_OUTPUT_SUCCESS_DIR), failed: listDir(RESPONSE_OUTPUT_FAILED_DIR), api: listDir(MIDDLEWARE_API_RESPONSE_DIR) });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+app.get("/esb/status", (req, res) => {
+    try {
+        const ESB_DIR = path.join(__dirname, "Middleware_Data", "ESB");
+        const ARCHIVE_DIR = path.join(ESB_DIR, "archive");
+        const REJECTED_DIR = path.join(ESB_DIR, "rejected");
+        const listDir = (dir) => fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isFile()).map(e => e.name) : [];
+        res.json({ watch_folder: ESB_DIR, pending: listDir(ESB_DIR), archived: listDir(ARCHIVE_DIR), rejected: listDir(REJECTED_DIR), esb_gateway: ESB_BASE_URL });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
@@ -1087,24 +1140,17 @@ const WORKER_POOL = ["Worker Thread Alpha", "Worker Thread Beta"];
 
 async function runWorkerThreadInstance(workerName) {
     if (!pool || isManualProcessing) return;
-    if (engineState === "PAUSED") return; // 🕹️ orchestration gate — no new claims while paused
-    const allowCbs = currentBreakerState === "CLOSED";
-    const allowGov = govBreakerState === "CLOSED";
-    if (!allowCbs && !allowGov) return;
+    if (engineState === "PAUSED") return;
+    if (currentBreakerState !== "CLOSED") return;
 
     const workerIndex = WORKER_POOL.indexOf(workerName);
 
     try {
-        const request = pool.request()
-            .input("workerName", sql.VarChar, workerName)
-            .input("allowCbs", sql.Bit, allowCbs ? 1 : 0)
-            .input("allowGov", sql.Bit, allowGov ? 1 : 0);
-
+        const request = pool.request().input("workerName", sql.VarChar, workerName);
         let query = `
             WITH ClaimBatch AS (
                 SELECT TOP (20) id FROM messages WITH (UPDLOCK, ROWLOCK, READPAST)
                 WHERE status IN ('PENDING', 'RETRYING')
-                AND ( (target_system = 'cbs' AND @allowCbs = 1) OR (target_system <> 'cbs' AND @allowGov = 1) )
                 ORDER BY priority DESC, created_at ASC
             )
             UPDATE messages SET status = 'PROCESSING', updated_at = GETDATE(), locked_by = @workerName
@@ -1118,7 +1164,6 @@ async function runWorkerThreadInstance(workerName) {
                     SELECT TOP (20) id FROM messages WITH (UPDLOCK, ROWLOCK, READPAST)
                     WHERE status IN ('PENDING', 'RETRYING')
                     AND ABS(CHECKSUM(ISNULL(account_number, ''))) % @totalWorkers = @workerIndex
-                    AND ( (target_system = 'cbs' AND @allowCbs = 1) OR (target_system <> 'cbs' AND @allowGov = 1) )
                     ORDER BY priority DESC, created_at ASC
                 )
                 UPDATE messages SET status = 'PROCESSING', updated_at = GETDATE(), locked_by = @workerName
@@ -1134,18 +1179,72 @@ async function runWorkerThreadInstance(workerName) {
     } catch (e) {}
 }
 
+// ==========================================
+// 📂 LOCAL FOLDER INGESTION HANDLER
+// ==========================================
+async function ingestFromFolder(fileName, rawPayload, detectedContentType) {
+    let contentType = detectedContentType;
+    if (!contentType) {
+        contentType = "text/plain";
+        if (fileName.endsWith('.xml')) contentType = "application/xml";
+        else if (fileName.endsWith('.json')) contentType = "application/json";
+        else if (fileName.endsWith('.csv')) contentType = "text/csv";
+        else if (fileName.endsWith('.api')) contentType = "application/api";
+        else if (fileName.endsWith('.iso')) contentType = "application/iso8583";
+        else if (fileName.endsWith('.form')) contentType = "application/x-www-form-urlencoded";
+    }
+
+    const request_id = crypto.randomUUID();
+    const routing_key = "folder.inbound";
+    const local = extractLocalFields(rawPayload, contentType);
+    const target_system = "cbs";
+    const targetAccount = local?.from ? String(local.from) : "GENERIC_ACC";
+
+    await pool.request()
+        .input("request_id", sql.VarChar, request_id).input("routing_key", sql.VarChar, routing_key)
+        .input("payload", sql.NVarChar, JSON.stringify({ ...local, request_id })).input("raw_payload", sql.NVarChar, rawPayload).input("content_type", sql.VarChar, contentType)
+        .input("account_number", sql.VarChar, targetAccount).input("target_system", sql.VarChar, target_system).input("ttlSeconds", sql.Int, 3600)
+        .query(`
+            BEGIN TRANSACTION;
+            DECLARE @NextSeq INT;
+            SELECT @NextSeq = ISNULL(MAX(account_sequence_id), 0) + 1 FROM messages WITH (UPDLOCK, HOLDLOCK) WHERE account_number = @account_number;
+            INSERT INTO messages (request_id, routing_key, payload, raw_payload, content_type, status, retry_count, priority, account_number, account_sequence_id, target_system, workflow_stage, created_at, updated_at, expires_at)
+            VALUES (@request_id, @routing_key, @payload, @raw_payload, @content_type, 'PENDING', 0, 5, @account_number, @NextSeq, @target_system, 'RECEIVED', GETDATE(), GETDATE(), DATEADD(SECOND, @ttlSeconds, GETDATE()));
+            COMMIT TRANSACTION;
+        `);
+
+    await startWorkflowExecution(request_id, engineState === "PAUSED" ? "RECEIVED_WHILE_PAUSED" : "RECEIVED", { ...local, request_id });
+    if (engineState === "PAUSED") await pauseWorkflowExecution(request_id);
+
+    deliverFolderResponse(request_id, fileName, contentType).catch(e => {});
+
+    return request_id;
+}
+
+async function deliverFolderResponse(requestId, fileName, contentType) {
+    const outcome = await waitForMessageOutcome(requestId, 30000, 500);
+    if (outcome.outcome === "PROCESSED") {
+        writeResponseToOutputFolder(requestId, fileName, contentType, outcome.record.cbs_response, true);
+    } else if (outcome.outcome === "DLQ") {
+        const errorPayload = JSON.stringify({ status: "FAILED", request_id: requestId, error: outcome.record.error_message, retry_count: outcome.record.retry_count });
+        writeResponseToOutputFolder(requestId, fileName, contentType, errorPayload, false);
+    }
+}
+
 const PORT = 5000;
 connectDB().then(() => {
     app.listen(PORT, () => {
-        console.log(`🚀 High-Throughput Universal Middleware / ESB Engine running on port ${PORT}`);
+        console.log(`🚀 High-Throughput Universal Middleware / ESB Gateway running on port ${PORT}`);
+        console.log(`🏛️ Downstream integration point: ${ESB_BASE_URL} (channels: json, xml, csv, api)`);
         setInterval(() => runWorkerThreadInstance("Worker Thread Alpha"), 4000);
         setInterval(() => runWorkerThreadInstance("Worker Thread Beta"), 4500);
         setInterval(() => runHalfOpenProbe(), 2000);
-
-        armGovHealthProber();
-        setInterval(() => runGovHalfOpenProbe(), 2000);
         setInterval(() => reapStaleWorkerMessages(), 5000);
         setInterval(() => reapExpiredMessages(), 5000);
         setInterval(() => runReconciliationEngine(), 3600000);
+
+        if (typeof startFolderWatcher === 'function') {
+            startFolderWatcher(ingestFromFolder);
+        }
     });
 });

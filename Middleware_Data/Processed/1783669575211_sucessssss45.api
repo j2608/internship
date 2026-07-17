@@ -1,0 +1,8 @@
+{
+    "requestId": "SUCCESS-TEST-999",
+    "from": "PFMS_GOV_ACCOUNT",
+    "to": "ACC-999",
+    "amount": 25.00,
+    "transactionType": "NEFT",
+    "currency": "INR"
+}

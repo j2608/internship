@@ -1,0 +1,6 @@
+{
+    "request_id": "SUCCESS-TEST-777",
+    "senderAccount": "PFMS_GOV_ACCOUNT",
+    "targetAccount": "ACC-12345",
+    "amount": 2500.00
+}

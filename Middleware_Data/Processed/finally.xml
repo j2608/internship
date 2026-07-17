@@ -1,0 +1,6 @@
+<Request>
+        <RequestId>test-xml-0896</RequestId>
+        <SourceAccount>ACC789</SourceAccount>
+        <TargetAccount>ACC-999</TargetAccount>
+        <TotalAmount>2.00</TotalAmount>
+      </Request>

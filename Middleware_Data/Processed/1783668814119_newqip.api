@@ -1,0 +1,6 @@
+{
+    "request_id": "TEST-HAPPY-001",
+    "senderAccount": "PFMS_GOV_ACCOUNT",
+    "targetAccount": "ACC-12345",
+    "amount": 5000.00
+}

@@ -1,0 +1,6 @@
+{
+    "request_id": "API-TEST-001",
+    "senderAccount": "PFMS_GOV_ACCOUNT",
+    "targetAccount": "ACC-999",
+    "amount": 1500.00
+}
